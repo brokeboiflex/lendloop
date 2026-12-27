@@ -1,0 +1,147 @@
+{
+  "name": "LendLoop - Request Notification",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-request-notification",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "node-webhook-trigger",
+      "name": "Convex Request Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "webhookId": "lendloop-request-notification"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.N8N_WEBHOOK_SECRET;\nif (!secret) {\n  throw new Error('N8N_WEBHOOK_SECRET environment variable is not configured');\n}\n\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst ts = headers['x-lendloop-timestamp'] || headers['X-LendLoop-Timestamp'];\nconst sigHeader = headers['x-lendloop-signature'] || headers['X-LendLoop-Signature'] || '';\nconst rawBody = typeof item.binary?.data === 'undefined'\n  ? (typeof item.json.rawBody === 'string' ? item.json.rawBody : JSON.stringify(item.json.body ?? item.json))\n  : Buffer.from(item.binary.data.data, 'base64').toString('utf8');\n\nif (!ts || !sigHeader) {\n  return [{ json: { signatureValid: false, reason: 'Missing signature headers' } }];\n}\n\nconst parsedTs = Number(ts);\nif (!Number.isFinite(parsedTs) || Math.abs(Math.floor(Date.now() / 1000) - parsedTs) > 300) {\n  return [{ json: { signatureValid: false, reason: 'Timestamp outside 5-minute replay window' } }];\n}\n\nconst provided = sigHeader.startsWith('sha256=') ? sigHeader.slice(7) : sigHeader;\nconst expected = crypto.createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');\n\nconst a = Buffer.from(provided, 'utf8');\nconst b = Buffer.from(expected, 'utf8');\nconst valid = a.length === b.length && crypto.timingSafeEqual(a, b);\n\nconst body = item.json.body ?? JSON.parse(rawBody);\nreturn [{ json: { signatureValid: valid, payload: body } }];"
+      },
+      "id": "node-verify-hmac",
+      "name": "Verify HMAC Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.signatureValid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "node-if-valid",
+      "name": "Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"error\": \"Invalid or expired webhook signature\" }",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "node-respond-401",
+      "name": "Reject Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [920, 460]
+    },
+    {
+      "parameters": {
+        "jsCode": "const p = $input.first().json.payload;\nconst statusMessages = {\n  pending: `New borrow request for ${p.toolName} (${p.startDate} to ${p.endDate}).`,\n  approved: `Your request to borrow ${p.toolName} (${p.startDate} to ${p.endDate}) was approved.`,\n  declined: `Your request to borrow ${p.toolName} was declined.`,\n  returned: `Your loan of ${p.toolName} has been marked as returned.`\n};\n\n// Data minimization: forward only the recipient name/email and message text.\nreturn [{\n  json: {\n    eventId: p.eventId,\n    loanId: p.loanId,\n    status: p.status,\n    recipientName: p.recipient?.name ?? 'Neighbor',\n    recipientEmail: p.recipient?.email ?? null,\n    message: statusMessages[p.status] ?? `Loan status updated to ${p.status} for ${p.toolName}.`\n  }\n}];"
+      },
+      "id": "node-format-notification",
+      "name": "Build Minimal Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.NOTIFICATION_SINK_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Idempotency-Key",
+              "value": "={{ $json.eventId }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: 'lendloop-request-notification', to: $json.recipientEmail, recipient: $json.recipientName, text: $json.message, eventId: $json.eventId }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "node-send-notification",
+      "name": "Send Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1160, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"ok\": true, \"eventId\": \"{{ $('Build Minimal Notification').item.json.eventId }}\" }",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-respond-200",
+      "name": "Acknowledge Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1400, 220]
+    }
+  ],
+  "connections": {
+    "Convex Request Webhook": {
+      "main": [[{ "node": "Verify HMAC Signature", "type": "main", "index": 0 }]]
+    },
+    "Verify HMAC Signature": {
+      "main": [[{ "node": "Signature Valid?", "type": "main", "index": 0 }]]
+    },
+    "Signature Valid?": {
+      "main": [
+        [{ "node": "Build Minimal Notification", "type": "main", "index": 0 }],
+        [{ "node": "Reject Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build Minimal Notification": {
+      "main": [[{ "node": "Send Notification", "type": "main", "index": 0 }]]
+    },
+    "Send Notification": {
+      "main": [[{ "node": "Acknowledge Webhook", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "errorWorkflow": "LendLoop - Workflow Error Handler"
+  },
+  "active": false,
+  "versionId": "lendloop-request-notification-v1"
+}

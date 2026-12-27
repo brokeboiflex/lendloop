@@ -1,0 +1,66 @@
+{
+  "name": "LendLoop - Workflow Error Handler",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "node-error-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const err = $input.first().json;\n// Strip any request headers or credentials before alerting.\nreturn [{\n  json: {\n    severity: 'error',\n    workflowName: err.workflow?.name ?? 'unknown',\n    executionId: err.execution?.id ?? 'unknown',\n    lastNodeExecuted: err.execution?.lastNodeExecuted ?? 'unknown',\n    errorMessage: err.execution?.error?.message ?? 'Unknown workflow error',\n    occurredAt: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-sanitize-error",
+      "name": "Sanitize Error Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ERROR_ALERT_WEBHOOK_URL || $env.NOTIFICATION_SINK_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: 'lendloop-workflow-errors', alert: $json }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "node-alert-ops",
+      "name": "Send Failure Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [740, 300],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [[{ "node": "Sanitize Error Context", "type": "main", "index": 0 }]]
+    },
+    "Sanitize Error Context": {
+      "main": [[{ "node": "Send Failure Alert", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all"
+  },
+  "active": false,
+  "versionId": "lendloop-error-handler-v1"
+}
